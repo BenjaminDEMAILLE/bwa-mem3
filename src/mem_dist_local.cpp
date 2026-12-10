@@ -56,6 +56,7 @@
 #include "cohort_border.h"
 #include "cohort_engine.h"
 #include "fast_reader.h"
+#include "fast_reader_bseq.h"
 #include "fr_fastq.h"
 #include "io_utils.h"
 #include "offset_writer.h"
@@ -345,7 +346,7 @@ int scan_inputs(local_t *l, const mem_dist_run_t *r, std::vector<cohort_desc_t> 
              * the rank that reads it; one after the last batch (a 2nd input
              * longer than the 1st) is read by no rank, so rank 0 says it. */
             if (warn != NULL && got == 0 && l->rank == 0)
-                fprintf(stderr, "[W::bseq_read_fast] %s\n", warn);
+                fprintf(stderr, "[W::" BSEQ_READ_FAST_TAG "] %s\n", warn);
             if (got == 1) {
                 all->push_back(d);
                 continue;
