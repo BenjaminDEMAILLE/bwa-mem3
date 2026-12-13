@@ -2,7 +2,9 @@
 #include "mpi_mem_util.h"
 
 #include <cctype>
+#include <cinttypes>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
@@ -103,6 +105,39 @@ int mpi_knob_value(const char *value, long long lo, long long hi, long long dflt
     }
     *out = v;
     return 0;
+}
+
+int mpi_knob_choice(const char *value, const char *const *choices, int n, int *out)
+{
+    *out = 0;
+    if (value == NULL || *value == '\0') return 0;
+    for (int k = 0; k < n; ++k) {
+        if (strcmp(value, choices[k]) == 0) {
+            *out = k;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+std::string mpi_open_direct(const char *fn, uint64_t size, int *fd)
+{
+    /* O_NONBLOCK: the path may be a FIFO here, whose open would wait for a
+     * writer (it is rejected below as not a regular file). */
+    *fd = open(fn, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    struct stat st;
+    if (*fd < 0 || fstat(*fd, &st) != 0) return strerror(errno);
+    if (!S_ISREG(st.st_mode)) return "not a regular file here";
+    if ((uint64_t)st.st_size != size) {
+        char b[96];
+        snprintf(b, sizeof(b), "%" PRIu64 " bytes here, %" PRIu64 " on rank 0", (uint64_t)st.st_size, size);
+        return b;
+    }
+    /* Read as rank 0 reads, through a blocking descriptor. */
+    const int fl = fcntl(*fd, F_GETFL);
+    if (fl < 0 || fcntl(*fd, F_SETFL, fl & ~O_NONBLOCK) != 0)
+        return std::string("cannot make its descriptor blocking: ") + strerror(errno);
+    return "";
 }
 
 std::string mpi_dir_of(const std::string &path)

@@ -141,9 +141,53 @@ line.
 
 Every input `bwa-mem3 mem` reads works: plain, gzip and BGZF FASTQ or FASTA,
 standard input (`-`, which the launcher gives to rank 0) and `<cmd`. Rank 0
-reads the input once, finds the batch borders with the same parser the aligner
-uses, and sends each batch's text to the rank that aligns it. A `<cmd` input
-whose command fails (`ERROR: input command ... exited with status ...`) stops
+scans the input once to find the batch borders, with the same parser the
+aligner uses. How a rank then gets a batch's reads depends on the input:
+
+- **An uncompressed file** (a regular file, named by a path): every rank opens
+  the file itself, and rank 0 tells it only where the batch is and the
+  checksum (CRC-32) of those bytes in rank 0's file; the rank reads them from
+  its file and checks them. The file must be on a file system every node
+  sees, at the same path (a relative path is taken from each rank's working
+  directory), and it must not change during the run. Rank 0 reads each such
+  file twice: once to scan it, and again, usually from its page cache, for
+  the checksums (on a thread of its own, so the scan does not wait for
+  them) and for the batches it aligns itself.
+- **Anything else** (gzip, BGZF, standard input, `<cmd`, a URL): rank 0 sends
+  each batch's text to the rank that aligns it.
+
+At the start rank 0 says which it chose for each input, and why it sends one:
+
+```text
+[M::mpi] input 1 (r1.fq): read directly by every rank
+[M::mpi] input 2 (r2.fq.gz): fed by rank 0 (compressed)
+```
+
+When a rank cannot open an uncompressed input, or finds it of another size
+than rank 0 does, the run stops before opening the output or writing its
+header (and ends any `<cmd` input rank 0 has started), naming the inputs the
+rank cannot read:
+
+```text
+ERROR: rank 2 cannot read its batches of the input itself: input 1 (`r1.fq'): No such file or directory; set BWA_MEM3_MPI_INPUT=fed to have rank 0 send them
+```
+
+A rank whose copy has the same size but other content (a stale copy, another
+sample) stops the run at the first batch whose checksum differs, before that
+batch is written. The one exception is the input's last batch of read 2, when
+the reader stops before the end of its range (read 1 ended first): the rest of
+that range is then checked when the rank's pipeline ends. A mismatch there
+still fails the run: a temporary `-o` file is discarded, leaving the
+destination unchanged, but a stream may already contain that batch's records:
+
+```text
+[rank 1] ERROR: read_source: the bytes of file segment 1 (124400 bytes at offset 0) are not the ones it was made from (CRC-32 1f2e3d4c, expected 5a6b7c8d): the file differs from the one the batch was found in
+```
+
+`BWA_MEM3_MPI_INPUT=fed` makes rank 0 send the text of every input, for nodes
+that do not share the file. The output is the same either way.
+
+A `<cmd` input whose command fails (`ERROR: input command ... exited with status ...`) stops
 the run. A temporary `-o` file is discarded, leaving the destination unchanged;
 a stream may already contain partial output. A single process writes what it
 read and then exits with status 1.
@@ -232,8 +276,9 @@ Each rank holds the index and one batch's working set, as a single process
 does, plus the SAM text of the batches it has aligned but not yet written: a
 batch is written only once the lengths of all earlier batches are known. Rank 0
 stops handing out batches when a window of them (by default `2 × ranks + 2`) is
-outstanding, which bounds that. Rank 0 also holds the input text of the batches
-it has read and not yet handed out (up to the same window). Both scale with the
+outstanding, which bounds that. For an input it sends, rank 0 also holds the
+text of the batches it has read and not yet handed out (up to the same window);
+for an input every rank reads itself, it holds none. Both scale with the
 batch size, so `-K` is the control; at `-t 192` without `-K` a batch is about
 1.9 Gbases, several GB of SAM text.
 
@@ -247,6 +292,7 @@ to the other nodes. A malformed value is reported and the default used.
 | `BWA_MEM3_MPI_OUT_BLOCK` | 1048576 | the block size of the rule above (a power of two, 65536 to 67108864); use the file system's block or stripe size |
 | `BWA_MEM3_MPI_WINDOW` | `2 × ranks + 2` | batches handed out and not yet written, at most (1 to 1048576). Lower it to hold less SAM and input text (see [Memory](#memory)); a window below the number of ranks leaves ranks idle |
 | `BWA_MEM3_MPI_FSYNC` | 0 | 1: every rank flushes a regular output file to stable storage before closing it, so a write error a network file system reports only then is caught (a FIFO, a device or standard output is not flushed) |
+| `BWA_MEM3_MPI_INPUT` | `auto` | `auto`: every rank reads its batches of an uncompressed input file itself (see [Input](#input)); `fed`: rank 0 sends the text of every input |
 
 ## Messages and failures
 
@@ -256,8 +302,11 @@ the rank (`[rank 3] ...`), each with the hint lines that follow it; each
 holds the rest in an unlinked file in `$TMPDIR` (or `/tmp`), and a rank that
 can make that file in neither stops the run with its error. At the end
 rank 0 prints a line per rank (at the default `-v 3`; a lower `-v` omits it):
+It also reports how many bytes of input text rank 0 sent to other ranks
+(0 when they read every input themselves).
 
 ```text
+[M::mpi] rank 0 sent 0 bytes of input text to the other ranks
 [M::mpi] rank 1 of 4 aligned 30 batches; wrote 401653760 bytes itself and 1863452 through rank 0
 ```
 
@@ -277,8 +326,9 @@ The regression `test/regression/mpi_identity.sh` (`make test-mpi`, with
 `MPIRUN` and `MPIRUN_FLAGS` naming the launcher and its flags) compares
 `bwa-mem3.mpi` on 1 to 4 ranks with `bwa-mem3` built from the same tree, on a
 synthetic fixture whose equal-score placements make a misnumbered read
-visible: paired, interleaved, single-end and FASTA input; plain, gzip, mixed,
-`<cmd` and standard input; batches and texts over one 16 MiB message; `-o` to a
+visible: paired, interleaved, single-end and FASTA input; plain (direct or forced fed), gzip, mixed,
+`<cmd`, a FIFO and standard input; a rank whose plain input is missing,
+smaller, larger, non-regular, or the same size with different content; batches and texts over one 16 MiB message; `-o` to a
 new and to an existing file, a long destination name (still failure-atomic,
 with file and symbolic-link collisions at its compact temporary name refused),
 a FIFO, a symbolic link and `/dev/stdout`, standard output, 64 KiB blocks, a

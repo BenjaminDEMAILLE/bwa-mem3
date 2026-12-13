@@ -187,6 +187,64 @@ TEST_CASE("mpi_mem_util: BWA_MEM3_MPI_* values") {
     CHECK(v == 0);
 }
 
+TEST_CASE("mpi_mem_util: BWA_MEM3_MPI_INPUT names one of its choices") {
+    static const char *const modes[] = {"auto", "fed"};
+    int k = -1;
+    CHECK(mpi_knob_choice(NULL, modes, 2, &k) == 0);
+    CHECK(k == 0);
+    CHECK(mpi_knob_choice("", modes, 2, &k) == 0);
+    CHECK(k == 0);
+    CHECK(mpi_knob_choice("auto", modes, 2, &k) == 0);
+    CHECK(k == 0);
+    CHECK(mpi_knob_choice("fed", modes, 2, &k) == 0);
+    CHECK(k == 1);
+    // Exact names only: case, spaces, prefixes and other words are not choices.
+    for (const char *bad : {"FED", "fed ", " fed", "fe", "feed", "direct", "1"}) {
+        CAPTURE(bad);
+        k = -1;
+        CHECK(mpi_knob_choice(bad, modes, 2, &k) == -1);
+        CHECK(k == 0);
+    }
+}
+
+TEST_CASE("mpi_mem_util: a direct input is a regular file of rank 0's size, read through a blocking descriptor") {
+    bwa_tests::TempDir dir("mpi-direct");
+    const std::string plain = dir.file("r1.fq");
+    {
+        const int w = open(plain.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        REQUIRE(w >= 0);
+        REQUIRE(write(w, "@r\nACGT\n+\nIIII\n", 16) == 16);
+        close(w);
+    }
+    int fd = -1;
+    CHECK(mpi_open_direct(plain.c_str(), 16, &fd) == "");
+    REQUIRE(fd >= 0);
+    const int fl = fcntl(fd, F_GETFL);
+    CHECK(fl >= 0);
+    CHECK((fl & O_NONBLOCK) == 0);   // opened nonblocking, then made blocking
+    close(fd);
+
+    fd = -1;
+    CHECK(mpi_open_direct(plain.c_str(), 17, &fd) == "16 bytes here, 17 on rank 0");
+    if (fd >= 0) close(fd);
+
+    fd = -1;
+    CHECK(mpi_open_direct(dir.file("absent.fq").c_str(), 16, &fd) == strerror(ENOENT));
+    CHECK(fd < 0);
+
+    // A FIFO with no writer: the open returns at once, and it is refused.
+    const std::string fifo = dir.file("fifo.fq");
+    REQUIRE(mkfifo(fifo.c_str(), 0600) == 0);
+    fd = -1;
+    CHECK(mpi_open_direct(fifo.c_str(), 16, &fd) == "not a regular file here");
+    if (fd >= 0) close(fd);
+
+    // A directory is not a regular file either.
+    fd = -1;
+    CHECK(mpi_open_direct(dir.path().c_str(), 16, &fd) == "not a regular file here");
+    if (fd >= 0) close(fd);
+}
+
 TEST_CASE("mpi_mem_util: the output's directory and temporary name") {
     CHECK(mpi_dir_of("out.sam") == ".");
     CHECK(mpi_dir_of("/out.sam") == "/");

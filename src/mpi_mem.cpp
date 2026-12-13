@@ -6,9 +6,19 @@
  * batches it is given (cohort_engine), on a thread of its own. Rank 0 also
  * scans the input into batches (cohort_scan_next, on a scanner thread, reading
  * every input format the reader does: plain, gzip, BGZF, standard input, a
- * `<cmd`), and coordinates (cohort_coord): it hands each batch, with its text,
- * to the rank that asks next, and turns the lengths of the batches' SAM text
- * into output offsets.
+ * `<cmd`), and coordinates (cohort_coord): it hands each batch to the rank that
+ * asks next, and turns the lengths of the batches' SAM text into output
+ * offsets.
+ *
+ * Input. Each input is read one of two ways, which rank 0 decides at the start
+ * (setup_inputs). Direct: a regular plain-text file, which every rank opens
+ * itself; a batch is handed over as its byte range and the CRC-32 of those
+ * bytes in rank 0's file (taken by the hasher thread, off the scanner), and
+ * its rank reads the range with pread and checks the CRC as it reads
+ * (read_source), so a rank whose file differs from rank 0's stops the run
+ * before the batch's last record is read. Fed: anything else (compressed,
+ * standard input, a `<cmd`, a URL, or BWA_MEM3_MPI_INPUT=fed); rank 0 keeps
+ * the text it scans and sends each batch's text with the batch.
  *
  * Threads and MPI. Only the main thread calls MPI (MPI_THREAD_FUNNELED). The
  * pipeline, the scanner and the writer thread post events to the main thread's
@@ -56,6 +66,7 @@
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
+#include <libdeflate.h>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -94,6 +105,9 @@ namespace {
  *
  *   rank -> 0   T_REQUEST    the next batch, please (empty)
  *   0 -> rank   T_ASSIGN     m_assign_t, then len[0] and len[1] bytes of T_DATA
+ *                            (len[i] is 0 for a direct input: the rank reads
+ *                            the batch's range [ubeg, uend) of it itself and
+ *                            checks it against crc[i])
  *   0 -> rank   T_NO_MORE    no more batches (empty)
  *   rank -> 0   T_DONE       m_batch_t: batch `index`'s text is `len` bytes
  *   0 -> rank   T_PLACE      m_batch_t: write batch `index` at `offset` (file mode)
@@ -113,6 +127,7 @@ const uint64_t DATA_PIECE = (uint64_t)16 << 20;
 struct m_assign_t {
     cohort_desc_t d;
     uint64_t len[2];
+    uint32_t crc[2];      /* a direct input: the CRC-32 of the range in rank 0's file */
 };
 struct m_batch_t {
     int64_t index;
@@ -142,6 +157,7 @@ struct event_t {
     int owner = 0;
     char *buf[2] = {NULL, NULL};              /* EV_SCAN_BATCH */
     uint64_t len[2] = {0, 0};
+    uint32_t crc[2] = {0, 0};                 /* EV_SCAN_BATCH: a direct input's range */
     bool has_msg = false;                     /* EV_SCAN_BATCH: a warning; EV_SCAN_END: its text */
     std::string msg;
 };
@@ -157,10 +173,12 @@ struct write_job_t {
     uint64_t from[3], n[3], off[3];
 };
 
-/* A batch's text from the scanner, until it is assigned (rank 0). */
+/* A batch's text from the scanner, until it is assigned (rank 0). A direct
+ * input has none (NULL, 0). */
 struct scanned_t {
     char *buf[2];
     uint64_t len[2];
+    uint32_t crc[2];
 };
 
 void free_bufs(scanned_t *s)
@@ -171,10 +189,11 @@ void free_bufs(scanned_t *s)
 }
 
 /* One input of the scanner (rank 0): its reader, and the bytes read from it
- * and not yet handed out. */
+ * and not yet handed out (only counted, not kept, for a direct input). */
 struct spool_t {
     fast_reader_t *fr = NULL;
     mpi_spool_t bytes;
+    bool keep = true;    /* false: bytes counts a direct range without allocating */
 };
 
 struct mpi_t {
@@ -200,17 +219,24 @@ struct mpi_t {
     bool own_out_fd = false;                  /* out_fd was opened here (not standard output) */
 
     text_chunks_t header;                     /* rank 0: the SAM header, until open_out writes it */
+    /* Input, as rank 0 decided it (setup_inputs). in_direct[i]: input i is read
+     * directly, from in_fd[i] (this rank's descriptor of the file). */
+    bool fed_only = false;                    /* rank 0: BWA_MEM3_MPI_INPUT=fed */
+    bool in_direct[2] = {false, false};
+    int in_fd[2] = {-1, -1};
+
+    /* Rank 0, with a direct input: the hasher thread's queue, which the
+     * scanner's events pass through (hasher_main). */
+    bool hashing = false;
+    std::mutex hmu;
+    std::condition_variable hcv;
+    std::deque<event_t> hq;
+    std::thread hasher;
+
     uint64_t header_len = 0, header_hash = 0;
     cohort_engine *engine = NULL;
     mem_dist_run_t *run = NULL;
     bool ran_ok = false;
-
-    /* Rank 0's inputs, opened in run() before the output (as a single
-     * process opens them), read by the scanner. */
-    int n_in = 0;
-    void *ko[2] = {NULL, NULL};
-    spool_t sp[2];
-    fr_fastq_t *parser[2] = {NULL, NULL};
 
     pthread_t pipe_thread;
     bool pipe_joined = false;
@@ -267,6 +293,7 @@ struct mpi_t {
     /* Statistics. */
     int64_t batches = 0;
     uint64_t direct = 0, via_root = 0, max_fragment = 0;
+    uint64_t input_sent = 0;                  /* rank 0: bytes of input text sent to other ranks */
 };
 
 /* Never destroyed (see the top of this file); g_ops.ctx is the mpi_t. */
@@ -756,8 +783,10 @@ void coord_check(mpi_t *m, int rc)
     if (rc != 0) fatal("coordinator: %s", m->coord->error().c_str());
 }
 
-/* Answer this process's pipeline: batch `d` with its text (taken), or no more. */
-void answer(mpi_t *m, const cohort_desc_t *d, char *buf[2], const uint64_t len[2])
+/* Answer this process's pipeline: batch `d`, with its text (taken) for a fed
+ * input and its byte range of the file, checked against crc[i], for a direct
+ * one, or no more. */
+void answer(mpi_t *m, const cohort_desc_t *d, char *buf[2], const uint64_t len[2], const uint32_t crc[2])
 {
     m->request_out = false;
     if (d == NULL) {
@@ -779,6 +808,15 @@ void answer(mpi_t *m, const cohort_desc_t *d, char *buf[2], const uint64_t len[2
             m->ans_d = *d;
             memset(m->ans_seg, 0, sizeof(m->ans_seg));
             for (int i = 0; i < (paired ? 2 : 1); ++i) {
+                if (m->in_direct[i]) {
+                    m->ans_seg[i].kind = RS_SEG_FILE_PLAIN;
+                    m->ans_seg[i].fd = m->in_fd[i];
+                    m->ans_seg[i].offset = d->ubeg[i];
+                    m->ans_seg[i].len = (size_t)(d->uend[i] - d->ubeg[i]);
+                    m->ans_seg[i].check_crc = 1;
+                    m->ans_seg[i].crc = crc[i];
+                    continue;
+                }
                 m->ans_seg[i].kind = RS_SEG_MEM;
                 m->ans_seg[i].buf = (const unsigned char *)buf[i];
                 m->ans_seg[i].len = (size_t)len[i];
@@ -924,18 +962,19 @@ void drain_actions(mpi_t *m)
                 m->warn_for.erase(w);
             }
             if (a.rank == 0) {
-                answer(m, &a.d, s->buf, s->len);
+                answer(m, &a.d, s->buf, s->len, s->crc);
                 free_bufs(s);
             } else {
                 std::shared_ptr<void> keep(s, [](void *p) { free_bufs((scanned_t *)p); });
-                isend_ctrl(m, m_assign_t{a.d, {s->len[0], s->len[1]}}, a.rank, T_ASSIGN);
+                m->input_sent += s->len[0] + s->len[1];
+                isend_ctrl(m, m_assign_t{a.d, {s->len[0], s->len[1]}, {s->crc[0], s->crc[1]}}, a.rank, T_ASSIGN);
                 isend_data(m, s->buf[0], s->len[0], a.rank, keep);
                 isend_data(m, s->buf[1], s->len[1], a.rank, keep);
             }
             break;
         }
         case CA_NO_MORE:
-            if (a.rank == 0) answer(m, NULL, NULL, NULL);
+            if (a.rank == 0) answer(m, NULL, NULL, NULL, NULL);
             else isend_empty(m, a.rank, T_NO_MORE);
             break;
         case CA_PLACE:
@@ -1011,7 +1050,7 @@ void on_event(mpi_t *m, event_t &e)
         }
         break;
     case EV_SCAN_BATCH: {
-        scanned_t *s = new scanned_t{{e.buf[0], e.buf[1]}, {e.len[0], e.len[1]}};
+        scanned_t *s = new scanned_t{{e.buf[0], e.buf[1]}, {e.len[0], e.len[1]}, {e.crc[0], e.crc[1]}};
         m->scanned[e.d.index] = s;
         m->scan_reads += (uint64_t)e.d.n_reads;
         ++m->scan_batches;
@@ -1023,6 +1062,7 @@ void on_event(mpi_t *m, event_t &e)
     }
     case EV_SCAN_END:
         m->scanner.join();
+        if (m->hashing) m->hasher.join();   /* it passed this event on last */
         coord_check(m, m->coord->on_scan_end(e.rc, e.has_msg ? e.msg.c_str() : NULL));
         break;
     }
@@ -1039,20 +1079,24 @@ void on_message(mpi_t *m, int src, int tag)
             m_assign_t a = recv_ctrl<m_assign_t>(src, T_ASSIGN);
             char *buf[2] = {NULL, NULL};
             for (int i = 0; i < 2; ++i) {
+                const uint64_t range = a.d.uend[i] - a.d.ubeg[i];
+                if (a.len[i] != (m->in_direct[i] ? 0 : range))
+                    fatal("batch %" PRId64 " came with %" PRIu64 " bytes of input %d, which this rank reads %s",
+                          a.d.index, a.len[i], i + 1, m->in_direct[i] ? "itself" : "from rank 0 (whole ranges)");
                 if (a.len[i] == 0) continue;
                 if (a.len[i] > SIZE_MAX) fatal("batch %" PRId64 " does not fit in memory", a.d.index);
                 buf[i] = (char *)malloc((size_t)a.len[i]);
                 if (buf[i] == NULL) fatal("out of memory for batch %" PRId64 " (%" PRIu64 " bytes)", a.d.index, a.len[i]);
                 recv_data(0, buf[i], a.len[i]);
             }
-            answer(m, &a.d, buf, a.len);
+            answer(m, &a.d, buf, a.len, a.crc);
             free(buf[0]);   /* NULL unless the batch had a segment the reader does not read */
             free(buf[1]);
             break;
         }
         case T_NO_MORE:
             recv_empty(0, T_NO_MORE);
-            answer(m, NULL, NULL, NULL);
+            answer(m, NULL, NULL, NULL, NULL);
             break;
         case T_PLACE: {
             const m_batch_t b = recv_ctrl<m_batch_t>(0, T_PLACE);
@@ -1168,22 +1212,36 @@ void main_loop(mpi_t *m)
 
 /* ---- The scanner (rank 0) --------------------------------------------------------
  * Reads every input with the production reader and tokenizer
- * (cohort_scan_next), keeping the decompressed bytes it reads (the spool), and
- * hands each batch's byte range of each input to the main thread. */
+ * (cohort_scan_next), keeping the decompressed bytes it reads of a fed input
+ * (the spool), and hands each batch's byte range of each input to the main
+ * thread. */
 
 int tee_read(void *ctx, void *dst, int n)
 {
     spool_t *s = (spool_t *)ctx;
     const int got = fast_reader_read(s->fr, dst, n);
     if (got <= 0) return got;
-    if (mpi_spool_append(&s->bytes, dst, (size_t)got) != 0)
+    if (!s->keep) {
+        if ((size_t)got > SIZE_MAX - s->bytes.len) fatal("input range exceeds the spool's size limit");
+        s->bytes.len += (size_t)got;
+    } else if (mpi_spool_append(&s->bytes, dst, (size_t)got) != 0) {
         fatal("out of memory reading the input (%zu bytes held)", s->bytes.len);
+    }
     return got;
 }
 
-/* Take the bytes [ubeg, uend) of input `input` off the front of its spool. */
+/* Direct input keeps only the checked range accounting; fed input uses the
+ * shared spool helper for storage and transfer of ownership. */
 char *spool_take(spool_t *s, uint64_t ubeg, uint64_t uend, int input)
 {
+    if (!s->keep) {
+        if (ubeg != s->bytes.base || uend < ubeg || uend - ubeg > s->bytes.len)
+            fatal("batch range [%" PRIu64 ", %" PRIu64 ") of input %d is not the next %zu bytes read from %" PRIu64,
+                  ubeg, uend, input + 1, s->bytes.len, s->bytes.base);
+        s->bytes.len -= (size_t)(uend - ubeg);
+        s->bytes.base = uend;
+        return NULL;
+    }
     char *out = NULL;
     const int rc = mpi_spool_take(&s->bytes, ubeg, uend, &out);
     if (rc == ENOMEM) fatal("out of memory reading the input");
@@ -1193,33 +1251,84 @@ char *spool_take(spool_t *s, uint64_t ubeg, uint64_t uend, int input)
     return out;
 }
 
-/* Rank 0, in run() before the output is opened: open the inputs as a single
- * process does, in the same order, so a producer that writes an input FIFO
- * before it opens the output FIFO is served. A FIFO's open waits for its
- * writer here. */
-void open_inputs(mpi_t *m, const char *fn1, const char *fn2)
+/* The inputs rank 0 opened for its scanner (setup_inputs), which it hands to
+ * the scanner thread. */
+struct scan_in_t {
+    int n_in = 1;
+    std::string fn[2];
+    void *ko[2] = {NULL, NULL};
+    fast_reader_t *fr[2] = {NULL, NULL};
+};
+
+/* The scanner's events go to the main thread, through the hasher when an
+ * input is read directly. */
+void scan_emit(mpi_t *m, event_t &&e)
 {
-    const char *fn[2] = {fn1, fn2};
-    m->n_in = fn2 == NULL || *fn2 == '\0' ? 1 : 2;
-    for (int i = 0; i < m->n_in; ++i) {
-        int fd = -1;
-        m->ko[i] = kopen(fn[i], &fd);
-        if (m->ko[i] == NULL) fatal("fail to open file `%s'.", fn[i]);
-        const char *err = NULL;
-        m->sp[i].fr = fast_reader_dopen(fd, &err);
-        if (m->sp[i].fr == NULL) fatal("%s: %s", fn[i], err != NULL ? err : "failed to open input");
-        m->parser[i] = fr_fastq_init_src(tee_read, &m->sp[i]);
+    if (!m->hashing) {
+        post(m, std::move(e));
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(m->hmu);
+        m->hq.push_back(std::move(e));
+    }
+    m->hcv.notify_one();
+}
+
+/* The CRC-32 of the bytes [beg, end) of input `input`'s file, read with
+ * pread into `buf`. */
+uint32_t crc_range(int fd, uint64_t beg, uint64_t end, int input, std::vector<unsigned char> &buf)
+{
+    uint32_t crc = 0;
+    for (uint64_t at = beg; at < end;) {
+        const size_t want = end - at < buf.size() ? (size_t)(end - at) : buf.size();
+        const ssize_t got = pread(fd, buf.data(), want, (off_t)at);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0)
+            fatal("reading bytes %" PRIu64 " to %" PRIu64 " of input %d to checksum them: %s", at, end, input + 1,
+                  got < 0 ? strerror(errno) : "the file ends before them");
+        crc = libdeflate_crc32(crc, buf.data(), (size_t)got);
+        at += (uint64_t)got;
+    }
+    return crc;
+}
+
+/* Rank 0, with a direct input: take the CRC-32 of each batch's range of each
+ * direct input, from rank 0's own file (its page cache, as the scanner has
+ * just read it), and pass the scanner's events on in order. A thread of its
+ * own, so the serial scan, which bounds the run, does not pay for it. */
+void hasher_main(mpi_t *m)
+{
+    std::vector<unsigned char> buf((size_t)1 << 20);
+    for (;;) {
+        event_t e;
+        {
+            std::unique_lock<std::mutex> lk(m->hmu);
+            m->hcv.wait(lk, [m] { return !m->hq.empty(); });
+            e = std::move(m->hq.front());
+            m->hq.pop_front();
+        }
+        if (e.kind == EV_SCAN_BATCH)
+            for (int i = 0; i < 2; ++i)
+                if (m->in_direct[i]) e.crc[i] = crc_range(m->in_fd[i], e.d.ubeg[i], e.d.uend[i], i, buf);
+        const bool end = e.kind == EV_SCAN_END;
+        post(m, std::move(e));
+        if (end) return;
     }
 }
 
-void scanner_main(mpi_t *m, std::string fn1, std::string fn2, int64_t task_size)
+/* Reads the inputs rank 0 opened (setup_inputs). */
+void scanner_main(mpi_t *m, scan_in_t in, int64_t task_size)
 {
     const double t0 = realtime();
-    const std::string fn[2] = {fn1, fn2};
-    const int n_in = m->n_in;
-    void **ko = m->ko;
-    spool_t *sp = m->sp;
-    fr_fastq_t **p = m->parser;
+    const int n_in = in.n_in;
+    spool_t sp[2];
+    fr_fastq_t *p[2] = {NULL, NULL};
+    for (int i = 0; i < n_in; ++i) {
+        sp[i].fr = in.fr[i];
+        sp[i].keep = !m->in_direct[i];
+        p[i] = fr_fastq_init_src(tee_read, &sp[i]);
+    }
     cohort_scan_t *s = cohort_scan_new(p[0], p[1]);
     double busy = realtime() - t0;   /* time spent reading, not waiting for ranks to ask */
     for (;;) {
@@ -1238,7 +1347,7 @@ void scanner_main(mpi_t *m, std::string fn1, std::string fn2, int64_t task_size)
             e.d = d;
             for (int i = 0; i < n_in; ++i) {
                 e.buf[i] = spool_take(&sp[i], d.ubeg[i], d.uend[i], i);
-                e.len[i] = d.uend[i] - d.ubeg[i];
+                e.len[i] = sp[i].keep ? d.uend[i] - d.ubeg[i] : 0;
             }
             if (warn != NULL) {
                 e.has_msg = true;
@@ -1248,7 +1357,7 @@ void scanner_main(mpi_t *m, std::string fn1, std::string fn2, int64_t task_size)
                 std::lock_guard<std::mutex> lk(m->smu);
                 ++m->unassigned;
             }
-            post(m, std::move(e));
+            scan_emit(m, std::move(e));
             continue;
         }
         e.kind = EV_SCAN_END;
@@ -1267,14 +1376,14 @@ void scanner_main(mpi_t *m, std::string fn1, std::string fn2, int64_t task_size)
              * A single process still writes what it read and then exits 1;
              * here the run ends at once and discards a temporary output (the
              * other ranks may still be aligning). Streams may be partial. */
-            const int rc = kclose(ko[i]);
+            const int rc = kclose(in.ko[i]);
             if (rc != 0 && got == 0) {
-                fprintf(stderr, "ERROR: input command `%s' exited with status %d\n", fn[i].c_str(), rc);
+                fprintf(stderr, "ERROR: input command `%s' exited with status %d\n", in.fn[i].c_str(), rc);
                 exit(EXIT_FAILURE);
             }
         }
         m->scan_secs = busy;
-        post(m, std::move(e));
+        scan_emit(m, std::move(e));
         return;
     }
 }
@@ -1304,6 +1413,18 @@ long long knob(const char *name, long long lo, long long hi, long long dflt, boo
     return v;
 }
 
+/* A BWA_MEM3_MPI_* setting that names one of `choices` (n of them), read on
+ * rank 0 like knob(): unset or empty gives 0 (the first, the default); any
+ * other name is reported and gives 0. */
+int knob_choice(const char *name, const char *const *choices, int n, const char *what)
+{
+    const char *e = getenv(name);
+    int k = 0;
+    if (mpi_knob_choice(e, choices, n, &k) != 0)
+        fprintf(stderr, "[W::mpi] %s=%s is not %s; using the default\n", name, e, what);
+    return k;
+}
+
 struct out_cfg_t {
     int32_t ok, kind, fsync_out, window;
     uint64_t block;
@@ -1326,6 +1447,8 @@ FILE *open_output(void *ctx, const char *out_path)
                                    "a power of two from 65536 to 67108864");
         cfg.window = (int32_t)knob("BWA_MEM3_MPI_WINDOW", 1, 1 << 20, 0, false, "a number of batches from 1 to 1048576");
         cfg.fsync_out = (int32_t)knob("BWA_MEM3_MPI_FSYNC", 0, 1, 0, false, "0 or 1");
+        static const char *const input_modes[] = {"auto", "fed"};
+        m->fed_only = knob_choice("BWA_MEM3_MPI_INPUT", input_modes, 2, "auto or fed") == 1;
         if (out_path != NULL) {
             struct stat st;
             const int lst = out_path[0] != '\0' ? lstat(out_path, &st) : -1;
@@ -1628,13 +1751,129 @@ void print_settings(const mpi_t *m)
             m->n_ranks, how.c_str(), m->coord->window(), m->block, m->fsync_out ? "on" : "off");
 }
 
+struct in_cfg_t {
+    int32_t direct[2];
+    uint64_t size[2];
+};
+
+/* Decide, with every rank, how each input is read (see the top of this file).
+ * Rank 0 opens the inputs for its scanner (into *in) and picks direct for a
+ * file named by a path that is a regular file opened at its start and that
+ * its reader reads as plain text, unless BWA_MEM3_MPI_INPUT=fed. Every rank
+ * then opens each direct input itself (rank 0 keeps a duplicate of its
+ * scanner's descriptor, so it reads the file it scans) and checks that it is a
+ * regular file of the size rank 0 found; when any rank cannot, the run stops
+ * with every input each rank failed on, naming BWA_MEM3_MPI_INPUT=fed. (The
+ * content is checked batch by batch: see the top of this file.) A failure to
+ * open an input on rank 0 ends the run as main_mem would. */
+int setup_inputs(mpi_t *m, const mem_dist_run_t *r, scan_in_t *in)
+{
+    const char *fn[2] = {r->fn1, r->fn2};
+    const int n_in = r->fn2 != NULL ? 2 : 1;
+    in_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    const char *why[2] = {NULL, NULL};
+    if (m->rank == 0) {
+        in->n_in = n_in;
+        for (int i = 0; i < n_in; ++i) {
+            in->fn[i] = fn[i];
+            int fd = -1;
+            in->ko[i] = kopen(fn[i], &fd);
+            if (in->ko[i] == NULL) fatal("fail to open file `%s'.", fn[i]);
+            struct stat st;
+            memset(&st, 0, sizeof(st));
+            const bool local = kopen_is_local_path(fn[i]) != 0;
+            const bool regular = local && fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+            /* Ranges are offsets from where the reader starts, which is the
+             * file's offset 0 only for a file opened at its start (not, say,
+             * /dev/stdin on a file read part-way). Before the reader reads. */
+            const bool at_start = regular && lseek(fd, 0, SEEK_CUR) == 0;
+            const char *err = NULL;
+            in->fr[i] = fast_reader_dopen(fd, &err);
+            if (in->fr[i] == NULL) fatal("%s: %s", fn[i], err != NULL ? err : "failed to open input");
+            if (m->fed_only) why[i] = "BWA_MEM3_MPI_INPUT=fed";
+            else if (!local) why[i] = "not a file";
+            else if (!regular) why[i] = "not a regular file";
+            else if (!at_start) why[i] = "not read from its start";
+            else if (fast_reader_format(in->fr[i]) != FR_PLAIN) why[i] = "compressed";
+            else if ((m->in_fd[i] = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) why[i] = "its descriptor cannot be duplicated";
+            cfg.direct[i] = why[i] == NULL;
+            cfg.size[i] = cfg.direct[i] ? (uint64_t)st.st_size : 0;
+        }
+    }
+    MPI_Bcast(&cfg, sizeof(cfg), MPI_BYTE, 0, MPI_COMM);
+    std::string bad;
+    for (int i = 0; i < n_in; ++i) {
+        m->in_direct[i] = cfg.direct[i] != 0;
+        if (!m->in_direct[i] || m->rank == 0) continue;
+        const std::string w = mpi_open_direct(fn[i], cfg.size[i], &m->in_fd[i]);
+        if (!w.empty())
+            bad += std::string(bad.empty() ? "" : "; ") + "input " + std::to_string(i + 1) + " (`" + fn[i] + "'): " + w;
+    }
+    const int32_t failed = !bad.empty();
+    char msg[DIST_DIFF_MAX] = {};
+    snprintf(msg, sizeof(msg), "%s", bad.c_str());
+    const size_t count = m->rank == 0 ? (size_t)m->n_ranks : 1;
+    std::vector<int32_t> failures(count);
+    std::vector<char> messages(DIST_DIFF_MAX * count);
+    MPI_Gather(&failed, 1, MPI_INT32_T, failures.data(), 1, MPI_INT32_T, 0, MPI_COMM);
+    MPI_Gather(msg, (int)DIST_DIFF_MAX, MPI_CHAR, messages.data(), (int)DIST_DIFF_MAX, MPI_CHAR, 0, MPI_COMM);
+    int32_t n_bad = 0;
+    if (m->rank == 0) {
+        for (int k = 0; k < m->n_ranks; ++k) {
+            if (!failures[(size_t)k]) continue;
+            fprintf(stderr, "ERROR: rank %d cannot read its batches of the input itself: %s; set "
+                            "BWA_MEM3_MPI_INPUT=fed to have rank 0 send them\n", k, messages.data() + DIST_DIFF_MAX * (size_t)k);
+            ++n_bad;
+        }
+        if (n_bad == 0 && bwa_verbose >= 3) {
+            for (int i = 0; i < n_in; ++i) {
+                if (m->in_direct[i]) fprintf(stderr, "[M::mpi] input %d (%s): read directly by every rank\n", i + 1, fn[i]);
+                else fprintf(stderr, "[M::mpi] input %d (%s): fed by rank 0 (%s)\n", i + 1, fn[i], why[i]);
+            }
+        }
+    }
+    MPI_Bcast(&n_bad, 1, MPI_INT32_T, 0, MPI_COMM);
+    if (n_bad != 0) g_reported.store(1);
+    return n_bad == 0 ? 0 : -1;
+}
+
+void close_inputs(mpi_t *m)
+{
+    for (int i = 0; i < 2; ++i) {
+        if (m->in_fd[i] >= 0) close(m->in_fd[i]);
+        m->in_fd[i] = -1;
+    }
+}
+
+/* A run refused after setup_inputs (by setup_inputs itself or by open_out):
+ * release what rank 0 opened for its scanner, which never starts. The reader
+ * is closed before kclose, so a `<cmd` producer still writing gets EPIPE, and
+ * kclose ends one that keeps running; without this it would outlive the run. */
+void abandon_inputs(mpi_t *m, scan_in_t *in)
+{
+    for (int i = 0; i < 2; ++i) {
+        fast_reader_close(in->fr[i]);
+        in->fr[i] = NULL;
+        if (in->ko[i] != NULL) kclose(in->ko[i]);
+        in->ko[i] = NULL;
+    }
+    close_inputs(m);
+}
+
 int run(void *ctx, mem_dist_run_t *r)
 {
     mpi_t *m = (mpi_t *)ctx;
     m->run = r;
     if (check_ranks(m, r) != 0) return -1;
-    if (m->rank == 0) open_inputs(m, r->fn1, r->fn2);
-    if (open_out(m) != 0) return -1;
+    /* Inputs before the output, as a single process opens them, so a
+     * producer that writes an input FIFO before it opens the output FIFO is
+     * served (rank 0's open of a FIFO waits for its writer). */
+    scan_in_t in;
+    if (setup_inputs(m, r, &in) != 0 || open_out(m) != 0) {
+        abandon_inputs(m, &in);
+        return -1;
+    }
     if (m->rank == 0) {
         m->coord = new cohort_coord(m->n_ranks, m->header_len, m->file_mode, m->window);
         m->scan_limit = m->coord->window();
@@ -1644,9 +1883,11 @@ int run(void *ctx, mem_dist_run_t *r)
         print_settings(m);
     }
     m->writer = std::thread(writer_main, m);
-    if (m->rank == 0)
-        m->scanner = std::thread(scanner_main, m, std::string(r->fn1), std::string(r->fn2 != NULL ? r->fn2 : ""),
-                                 r->aux->task_size);
+    if (m->rank == 0) {
+        m->hashing = m->in_direct[0] || m->in_direct[1];
+        if (m->hashing) m->hasher = std::thread(hasher_main, m);
+        m->scanner = std::thread(scanner_main, m, in, r->aux->task_size);
+    }
     /* The pipeline gets a main thread's stack: macOS gives other threads
      * 512 KiB. */
     pthread_attr_t attr;
@@ -1662,6 +1903,7 @@ int run(void *ctx, mem_dist_run_t *r)
     }
     m->wcv.notify_one();
     m->writer.join();
+    close_inputs(m);   /* the pipeline, which reads them, has ended */
     m->ran_ok = true;
     return 0;
 }
@@ -1795,6 +2037,7 @@ int finish(void *ctx)
         fprintf(stderr, "[M::mpi] rank 0 scanned %" PRIu64 " reads in %" PRId64 " batches in %.2f s of reading (%.0f reads/s)\n",
                 m->scan_reads, m->scan_batches, m->scan_secs,
                 m->scan_secs > 0 ? (double)m->scan_reads / m->scan_secs : 0.0);
+        fprintf(stderr, "[M::mpi] rank 0 sent %" PRIu64 " bytes of input text to the other ranks\n", m->input_sent);
         for (int k = 0; k < m->n_ranks; ++k) {
             fprintf(stderr, "[M::mpi] rank %d of %d aligned %" PRId64 " batches; wrote %" PRIu64
                             " bytes itself and %" PRIu64 " through rank 0\n",

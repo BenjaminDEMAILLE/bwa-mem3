@@ -63,6 +63,20 @@ bool mpi_launcher_size_above_one(char *const *env, std::string *name, std::strin
  * (the caller warns). */
 int mpi_knob_value(const char *value, long long lo, long long hi, long long dflt, bool pow2, long long *out);
 
+/* The index in `choices` (n of them) of a BWA_MEM3_MPI_* setting `value`
+ * (getenv) that names one: NULL or empty gives 0 (the first, the default).
+ * Returns 0 with *out set, or -1 with *out = 0 for any other name (the caller
+ * warns). */
+int mpi_knob_choice(const char *value, const char *const *choices, int n, int *out);
+
+/* ---- Inputs ---------------------------------------------------------------------- */
+
+/* Open `fn`, a direct input, on a rank other than 0 (into *fd, -1 when the
+ * open fails; the caller closes it) and check it: "" when it is a regular
+ * file of `size` bytes, left with a blocking descriptor, else why not. The
+ * open does not block on a FIFO (which is reported as not a regular file). */
+std::string mpi_open_direct(const char *fn, uint64_t size, int *fd);
+
 /* ---- The output ----------------------------------------------------------------- */
 
 /* The directory of `path`: "." for a bare name, "/" for "/name". */
