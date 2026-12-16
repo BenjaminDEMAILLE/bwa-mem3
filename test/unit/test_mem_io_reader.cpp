@@ -32,11 +32,13 @@
 //     number of records; paired files are read in lockstep, interleaved (end 1,
 //     end 2, ...);
 //   - a quality string of the wrong length, in either file of a pair, is a
-//     fatal error, and so are paired files with different read counts and a
-//     gzip or BGZF stream cut at a member or block
+//     fatal error, and so is a gzip or BGZF stream cut at a member or block
 //     boundary: the default reader fails as it reads, the legacy one when
 //     `mem` closes the input (err_gzclose), since zlib's gzread reports the
-//     cut as end of file.
+//     cut as end of file;
+//   - paired files with different read counts are a fatal error in both
+//     readers, as they read, naming the file that ran short, also when it
+//     ends at a batch boundary.
 //
 // The two readers differ in one documented way: the default reader keeps a
 // record's comment only when asked to (copy_comment, set by -C), since `mem`
@@ -415,12 +417,14 @@ TEST_CASE("mem_io reader: two files are read in lockstep and interleaved"
 
 namespace {
 
-// Runs a reader over a file, or a pair of files, in a forked child (stderr
-// silenced, no core file) and closes the input as `mem` does, and returns the
+// Runs a reader over a file, or a pair of files, in a forked child (stderr to
+// `err_path`, no core file) and closes the input as `mem` does, and returns the
 // child's wait status: a reader that rejects the input, or an input whose
 // close reports an error (err_gzclose, for the legacy reader), exits with
-// EXIT_FAILURE.
-int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = "") {
+// EXIT_FAILURE. Each batch the reader returns is logged to stderr as
+// "batch of N records", before any error. `chunk` is the batch size in bases.
+int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = "",
+                  int64_t chunk = 1 << 20, const char *err_path = "/dev/null") {
     return bwa_tests::run_in_child([&] {
         int n = 0;
         int64_t size = 0;
@@ -429,7 +433,10 @@ int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = ""
             gzFile g1 = gzopen(f1.c_str(), "r"), g2 = f2.empty() ? NULL : gzopen(f2.c_str(), "r");
             if (g1 == NULL || (!f2.empty() && g2 == NULL)) _exit(4);
             kseq_t *k1 = kseq_init(g1), *k2 = g2 ? kseq_init(g2) : NULL;
-            while (bseq_read_orig(1 << 20, &n, k1, k2, &size, &arena) != NULL && n > 0) arena = NULL;
+            while (bseq_read_orig(chunk, &n, k1, k2, &size, &arena) != NULL && n > 0) {
+                fprintf(stderr, "batch of %d records\n", n);
+                arena = NULL;
+            }
             kseq_destroy(k1);
             err_gzclose(g1);
             if (k2) {
@@ -441,9 +448,31 @@ int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = ""
             fast_reader_t *r2 = f2.empty() ? NULL : fast_reader_dopen(open(f2.c_str(), O_RDONLY), NULL);
             if (r1 == NULL || (!f2.empty() && r2 == NULL)) _exit(4);
             void *k1 = fast_kseq_init(r1), *k2 = r2 ? fast_kseq_init(r2) : NULL;
-            while (bseq_read_fast(1 << 20, &n, k1, k2, &size, &arena, 1) != NULL && n > 0) arena = NULL;
+            while (bseq_read_fast(chunk, &n, k1, k2, &size, &arena, 1) != NULL && n > 0) {
+                fprintf(stderr, "batch of %d records\n", n);
+                arena = NULL;
+            }
         }
-    });
+    }, err_path);
+}
+
+// read_in_child with the child's stderr kept: its wait status and its stderr.
+struct ChildRun {
+    int status;
+    std::string err;
+};
+ChildRun read_in_child_err(bwa_tests::TempDir &dir, bool legacy, const std::string &f1, const std::string &f2,
+                           int64_t chunk = 1 << 20) {
+    const std::string path = dir.file("child_err.txt");
+    ChildRun r;
+    r.status = read_in_child(legacy, f1, f2, chunk, path.c_str());
+    // The child's redirect creates the file; require it, so an empty read is
+    // not vacuous.
+    FILE *fp = fopen(path.c_str(), "rb");
+    REQUIRE(fp != NULL);
+    fclose(fp);
+    r.err = dir.read("child_err.txt");
+    return r;
 }
 
 }  // namespace
@@ -482,25 +511,48 @@ TEST_CASE("mem_io reader: a wrong-length quality string, a cut gzip or BGZF stre
         }
         // The same faults in the second file of a pair: at its first record,
         // and after the first file has ended (the reader drains the second).
+        // Mismatched read counts are fatal too, so each check pins the
+        // message: only the fault under test may end the read.
+        const std::string fn = leg ? "[bseq_read_orig] " : "[bseq_read_fast] ";
+        dir.write("one.fq", "@a\nAC\n+\nII\n");
         const char *bad_mates[] = {"short_qual.fq", "long_qual.fq"};
         for (const char *f : bad_mates) {
             CAPTURE(std::string(f));
-            const int st = read_in_child(leg, dir.file("good.fq"), dir.file(f));
-            CHECK(WIFEXITED(st));
-            CHECK(WEXITSTATUS(st) == EXIT_FAILURE);
+            // one.fq has one record, as each bad mate does.
+            const ChildRun r = read_in_child_err(dir, leg, dir.file("one.fq"), dir.file(f));
+            CHECK(WIFEXITED(r.status));
+            CHECK(WEXITSTATUS(r.status) == EXIT_FAILURE);
+            CHECK(r.err == fn + "malformed FASTQ record or read/decode error in the 2nd input (record 0)\n");
         }
-        dir.write("one.fq", "@a\nAC\n+\nII\n");
+        // The drained 2nd file holds a record more than the 1st by design.
         dir.write("good_then_bad.fq", "@a\nAC\n+\nII\n@b\nACGT\n+\nII\n");
-        const int drained = read_in_child(leg, dir.file("one.fq"), dir.file("good_then_bad.fq"));
-        CHECK(WIFEXITED(drained));
-        CHECK(WEXITSTATUS(drained) == EXIT_FAILURE);
-        // Mate files with different read counts, either way round.
-        const char *uneven[][2] = {{"good.fq", "one.fq"}, {"one.fq", "good.fq"}};
-        for (const auto &u : uneven) {
-            CAPTURE(std::string(u[0]));
-            const int st = read_in_child(leg, dir.file(u[0]), dir.file(u[1]));
-            CHECK(WIFEXITED(st));
-            CHECK(WEXITSTATUS(st) == EXIT_FAILURE);
+        const ChildRun drained = read_in_child_err(dir, leg, dir.file("one.fq"), dir.file("good_then_bad.fq"));
+        CHECK(WIFEXITED(drained.status));
+        CHECK(WEXITSTATUS(drained.status) == EXIT_FAILURE);
+        CHECK(drained.err == fn + (leg ? "malformed FASTQ record or read/decode error in the 2nd input (record 2)\n"
+                                       : "malformed FASTQ record or read/decode error in the 2nd input while draining "
+                                         "after the 1st input ended\n"));
+        // Mate files with different read counts, either way round: in one
+        // batch, and with a 4-base chunk, which ends the first batch after
+        // the first pair, so the shorter file ends at a batch boundary and
+        // the error follows that batch.
+        struct Uneven {
+            const char *f1, *f2, *which;
+            int64_t chunk;
+            const char *before;
+        };
+        const Uneven uneven[] = {{"good.fq", "one.fq", "2nd", 1 << 20, ""},
+                                 {"one.fq", "good.fq", "1st", 1 << 20, ""},
+                                 {"good.fq", "one.fq", "2nd", 4, "batch of 2 records\n"},
+                                 {"one.fq", "good.fq", "1st", 4, "batch of 2 records\n"}};
+        for (const Uneven &u : uneven) {
+            CAPTURE(std::string(u.f1));
+            CAPTURE(u.chunk);
+            const ChildRun r = read_in_child_err(dir, leg, dir.file(u.f1), dir.file(u.f2), u.chunk);
+            CHECK(WIFEXITED(r.status));
+            CHECK(WEXITSTATUS(r.status) == EXIT_FAILURE);
+            CHECK(r.err == std::string(u.before) + fn + "the " + u.which + " file has fewer sequences" +
+                               BSEQ_UNEVEN_HINT + "\n");
         }
         // The controls: well-formed files read to the end and exit 0.
         for (const char *f : ok_files) {
