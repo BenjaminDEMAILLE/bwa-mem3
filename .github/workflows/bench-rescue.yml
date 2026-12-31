@@ -1,0 +1,70 @@
+name: bench-rescue
+# Before/after of one branch against main on hosted x86 and arm64 runners: the same reads, alternating
+# rounds, user time and SAM checksum. Lives on bench/* branches of a fork only.
+on:
+  push:
+    branches: ['bench/**']
+permissions:
+  contents: read
+env:
+  BASE_REF: 3a9e4970
+  HEAD_REF: ${{ github.sha }}
+  ROUNDS: 12
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        # hosted x86 runners differ in CPU from job to job: three draws
+        include:
+          - {os: ubuntu-24.04, arch: avx2, draw: 1}
+          - {os: ubuntu-24.04, arch: avx2, draw: 2}
+          - {os: ubuntu-24.04, arch: avx2, draw: 3}
+          - {os: ubuntu-24.04-arm, arch: '', draw: 1}
+    name: ${{ matrix.os }} ${{ matrix.draw }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env: {CXX: clang++-19, CC: clang-19}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with: {fetch-depth: 0, submodules: recursive, persist-credentials: false}
+      - uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+        with: {packages: zlib1g-dev libdeflate-dev bwa autoconf automake samtools libomp-dev ccache time, version: 1.1}
+      - uses: ./.github/actions/install-clang-19
+      - uses: ./.github/actions/chr22-fixture
+      - name: Build both sides
+        env: {ARCH: "${{ matrix.arch }}"}
+        run: |
+          set -euo pipefail
+          git fetch -q https://github.com/fg-labs/bwa-mem3 main
+          cp -a . /tmp/base && git -C /tmp/base checkout -q "$BASE_REF" && git -C /tmp/base submodule update -q --init --recursive
+          for d in /tmp/base "$PWD"; do make -C "$d" -j"$(nproc)" ${ARCH:+arch=$ARCH} CXX="$CXX" USE_MIMALLOC=1 > "/tmp/build.log" 2>&1 || { tail -40 /tmp/build.log; exit 1; }; done
+          cp /tmp/base/bwa-mem3 /tmp/base.bin; cp ./bwa-mem3 /tmp/head.bin
+          /tmp/head.bin index /tmp/chr22/chr22.fa > /dev/null 2>&1
+      - name: Simulate reads
+        run: |
+          set -euo pipefail
+          for l in 100 150 250; do
+            pixi run --locked --manifest-path test/holodeck/pixi.toml -- holodeck simulate \
+              -r /tmp/chr22/chr22.fa -o "/tmp/r$l" --coverage 8 --read-length "$l" \
+              --fragment-mean "$((l * 3))" --fragment-stddev 60 --seed 42 --min-error-rate 0.001 --max-error-rate 0.01
+          done; ls -l /tmp/r*
+      - name: Alternating rounds
+        run: |
+          set -euo pipefail
+          { echo "### ${{ matrix.os }} draw ${{ matrix.draw }}: $(lscpu | sed -n 's/^Model name: *//p' | head -1)"
+            echo; echo "| reads | side | user s, median | user s, min | SAM |"; echo "|---|---|---|---|---|"; } | tee -a "$GITHUB_STEP_SUMMARY"
+          for l in 100 150 250; do
+            f=("/tmp/r$l.r1.fastq.gz" "/tmp/r$l.r2.fastq.gz")
+            for s in base head; do
+              /tmp/$s.bin mem -t "$(nproc)" /tmp/chr22/chr22.fa "${f[@]}" 2>/dev/null | grep -v '^@PG' | sha256sum | cut -c1-16 > /tmp/$s.sum; : > /tmp/$s.t
+            done
+            cmp /tmp/base.sum /tmp/head.sum
+            for r in $(seq "$ROUNDS"); do
+              if (( r % 2 )); then o="base head"; else o="head base"; fi
+              for s in $o; do /usr/bin/time -f %U -a -o /tmp/$s.t /tmp/$s.bin mem -t "$(nproc)" /tmp/chr22/chr22.fa "${f[@]}" > /dev/null 2>&1; done
+            done
+            for s in base head; do
+              sort -n /tmp/$s.t | awk -v l="$l" -v s="$s" -v m="$(cat /tmp/$s.sum)" '{v[NR]=$1}END{printf "| %d | %s | %.2f | %.2f | %s |\n", l, s, (v[int((NR+1)/2)]+v[int(NR/2)+1])/2, v[1], m}'
+            done | tee -a "$GITHUB_STEP_SUMMARY"
+          done
